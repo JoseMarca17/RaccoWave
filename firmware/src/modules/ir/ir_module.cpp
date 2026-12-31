@@ -5,10 +5,6 @@
 #include <IRutils.h>
 
 // Adapted from Bruce firmware/src/modules/ir/ir_read.cpp
-static uint32_t necCommandWithInverse(uint32_t command) {
-    return (command & 0xFF) | (((~command) & 0xFF) << 8);
-}
-
 static const char *getParsedProtocolName(const decode_results &r) {
     switch (r.decode_type) {
         case decode_type_t::RC5: return (r.command > 0x3F) ? "RC5X" : "RC5";
@@ -143,7 +139,6 @@ bool IrModule::handleCommand(
         bool ok = true;
         if (strcasecmp(proto, "NEC") == 0) {
             uint32_t data = static_cast<uint32_t>(_send->encodeNEC(address, command));
-            (void)necCommandWithInverse;
             _send->sendNEC(data, bits > 0 ? bits : 32);
         } else if (strcasecmp(proto, "SAMSUNG") == 0 || strcasecmp(proto, "Samsung32") == 0) {
             _send->sendSAMSUNG(command, bits > 0 ? bits : 32);
@@ -183,6 +178,18 @@ void IrModule::tick() {
     ev["bits"] = _results.bits;
     ev["value"] = static_cast<uint64_t>(_results.value);
     ev["repeat"] = _results.repeat;
+
+    // Emit state bytes hex for long AC/stateful protocols (like Bruce parse_state_signal)
+    if (hasACState(_results.decode_type) && _results.bits > 0) {
+        const uint16_t bytes = (_results.bits + 7) / 8;
+        const uint16_t cappedBytes = bytes > kStateSizeMax ? kStateSizeMax : bytes;
+        char hexBuf[kStateSizeMax * 2 + 1];
+        for (uint16_t i = 0; i < cappedBytes; ++i) {
+            snprintf(hexBuf + i * 2, 3, "%02X", _results.state[i]);
+        }
+        hexBuf[cappedBytes * 2] = '\0';
+        ev["state_hex"] = hexBuf;
+    }
 
     if (_rxRaw || _results.decode_type == decode_type_t::UNKNOWN) {
         JsonArray raw = ev["raw"].to<JsonArray>();

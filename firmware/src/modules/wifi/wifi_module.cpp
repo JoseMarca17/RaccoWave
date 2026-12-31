@@ -7,11 +7,23 @@
 
 namespace {
 
+static constexpr size_t PCAP_MAX_BYTES = 256;
+static constexpr size_t PCAP_QUEUE_LEN = 8;
+
 volatile uint8_t s_mode = 0;
-volatile uint16_t s_seq = 0;
-volatile uint32_t s_deauthCount = 0;
-volatile uint32_t s_probeCount = 0;
-volatile uint32_t s_pcapFrames = 0;
+uint32_t s_seq = 0;
+uint32_t s_deauthCount = 0;
+uint32_t s_probeCount = 0;
+uint32_t s_pcapFrames = 0;
+
+struct PcapFrameItem {
+    uint16_t seq;
+    uint32_t tsMs;
+    uint8_t channel;
+    int8_t rssi;
+    uint16_t len;
+    uint8_t data[PCAP_MAX_BYTES];
+};
 
 struct AlertEvent {
     uint8_t type; // 1 = deauth/disassoc, 2 = probe
@@ -25,6 +37,7 @@ struct AlertEvent {
 };
 
 QueueHandle_t s_alertQueue = nullptr;
+QueueHandle_t s_pcapQueue = nullptr;
 
 static void formatMac(const uint8_t mac[6], char out[18]) {
     snprintf(
@@ -43,22 +56,17 @@ void IRAM_ATTR wifiPromiscuousCb(void *buf, wifi_promiscuous_pkt_type_t type) {
 
     const uint8_t mode = s_mode;
 
-    if (mode == 2 /* SNIFF */) {
-        s_pcapFrames++;
-        const uint16_t capLen = len > 256 ? 256 : len;
-        uint8_t frame[11 + 256];
-        const uint16_t seq = s_seq++;
-        const uint32_t tsMs = millis();
-        frame[0] = static_cast<uint8_t>(RwFrame::StreamSubType::WIFI_PCAP);
-        memcpy(frame + 1, &seq, 2);
-        memcpy(frame + 3, &tsMs, 4);
-        frame[7] = static_cast<uint8_t>(pkt->rx_ctrl.channel);
-        frame[8] = static_cast<uint8_t>(static_cast<int8_t>(pkt->rx_ctrl.rssi));
-        memcpy(frame + 9, &capLen, 2);
-        memcpy(frame + 11, payload, capLen);
-        // Best-effort non-blocking serial write skipped inside ISR/WiFi task;
-        // emit alert/summary safely via queue in real deployments.
-        (void)frame;
+    if (mode == 2 /* SNIFF */ && s_pcapQueue) {
+        PcapFrameItem item;
+        item.seq = static_cast<uint16_t>(__atomic_fetch_add(&s_seq, 1, __ATOMIC_RELAXED));
+        item.tsMs = millis();
+        item.channel = static_cast<uint8_t>(pkt->rx_ctrl.channel);
+        item.rssi = static_cast<int8_t>(pkt->rx_ctrl.rssi);
+        item.len = len > PCAP_MAX_BYTES ? PCAP_MAX_BYTES : len;
+        memcpy(item.data, payload, item.len);
+        if (xQueueSend(s_pcapQueue, &item, 0) == pdTRUE) {
+            __atomic_fetch_add(&s_pcapFrames, 1, __ATOMIC_RELAXED);
+        }
         return;
     }
 
@@ -77,7 +85,7 @@ void IRAM_ATTR wifiPromiscuousCb(void *buf, wifi_promiscuous_pkt_type_t type) {
         ev.reason = (len >= 26)
             ? static_cast<uint16_t>(payload[24] | (payload[25] << 8))
             : 0;
-        s_deauthCount++;
+        __atomic_fetch_add(&s_deauthCount, 1, __ATOMIC_RELAXED);
         xQueueSend(s_alertQueue, &ev, 0);
     } else if (mode == 4 /* CLIENT_DETECT */ && subtype == 0x04) {
         AlertEvent ev{};
@@ -95,7 +103,7 @@ void IRAM_ATTR wifiPromiscuousCb(void *buf, wifi_promiscuous_pkt_type_t type) {
                 ev.ssid[slen] = '\0';
             }
         }
-        s_probeCount++;
+        __atomic_fetch_add(&s_probeCount, 1, __ATOMIC_RELAXED);
         xQueueSend(s_alertQueue, &ev, 0);
     }
 }
@@ -106,7 +114,7 @@ void WifiModule::appendCapabilities(JsonArray &caps) const {
     caps.add("wifi_scan_2g");
     caps.add("wifi_deauth_detect");
     caps.add("wifi_client_detect");
-    caps.add("wifi_sniff");
+    caps.add("wifi_sniff_pcap");
 }
 
 void WifiModule::stop() {
@@ -118,11 +126,16 @@ void WifiModule::stop() {
     }
     s_mode = 0;
     _mode = Mode::IDLE;
+    if (s_pcapQueue) xQueueReset(s_pcapQueue);
+    if (s_alertQueue) xQueueReset(s_alertQueue);
 }
 
 void WifiModule::startPromiscuous(Mode m, uint8_t channel, bool hop) {
     if (!s_alertQueue) {
         s_alertQueue = xQueueCreate(16, sizeof(AlertEvent));
+    }
+    if (!s_pcapQueue && m == Mode::SNIFF) {
+        s_pcapQueue = xQueueCreate(PCAP_QUEUE_LEN, sizeof(PcapFrameItem));
     }
     WiFi.mode(WIFI_STA);
     WiFi.disconnect(false, false);
@@ -192,9 +205,10 @@ bool WifiModule::handleCommand(
         ModuleManager::instance().prepareExclusive(this);
         stop();
         s_pcapFrames = 0;
+        s_seq = 0;
         startPromiscuous(Mode::SNIFF, args["channel"] | 1U, args["hop"] | true);
         reply["ok"] = true;
-        reply["mode"] = "sniff";
+        reply["mode"] = "sniff_pcap";
         return true;
     }
 
@@ -240,6 +254,30 @@ void WifiModule::tick() {
         _lastHopMs = millis();
         _channel = (_channel % 13) + 1;
         esp_wifi_set_channel(_channel, WIFI_SECOND_CHAN_NONE);
+    }
+
+    // Drain PCAP frames safely from the main loop (never inside Wi-Fi callback).
+    if (_mode == Mode::SNIFF && s_pcapQueue) {
+        PcapFrameItem item;
+        uint8_t drained = 0;
+        while (drained < 4 && xQueueReceive(s_pcapQueue, &item, 0) == pdTRUE) {
+            // [sub=0x30:1B][seq:2B LE][ts_ms:4B LE][ch:1B][rssi_i8:1B][len:2B LE][bytes]
+            uint8_t pkt[11 + PCAP_MAX_BYTES];
+            pkt[0] = static_cast<uint8_t>(RwFrame::StreamSubType::WIFI_PCAP);
+            memcpy(pkt + 1, &item.seq, 2);
+            memcpy(pkt + 3, &item.tsMs, 4);
+            pkt[7] = item.channel;
+            pkt[8] = static_cast<uint8_t>(item.rssi);
+            memcpy(pkt + 9, &item.len, 2);
+            memcpy(pkt + 11, item.data, item.len);
+            RwFrame::send(
+                RwFrame::Type::BIN_STREAM,
+                static_cast<uint8_t>(item.seq & 0xFF),
+                pkt,
+                11 + item.len
+            );
+            drained++;
+        }
     }
 
     if (s_alertQueue) {
