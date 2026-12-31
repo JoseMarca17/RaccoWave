@@ -1,13 +1,9 @@
 #pragma once
 
 #include "../../core/module.h"
-#include <IRrecv.h>
-#include <IRsend.h>
+#include "ir_rx.h"
+#include "ir_tx.h"
 
-// Adapted headless from Bruce:
-//   firmware/src/modules/ir/ir_read.{h,cpp}
-//   firmware/src/modules/ir/custom_ir.cpp
-//   firmware/src/core/serial_commands/ir_commands.cpp
 class IrModule : public IModule {
 public:
     const char *id() const override { return "ir"; }
@@ -23,13 +19,9 @@ public:
         JsonDocument &reply
     ) override;
     void tick() override;
-    bool isActive() const override { return _rxActive; }
+    bool isActive() const override { return _rx.isActive(); }
 
 private:
-    bool _rxActive = false;
-    bool _rxRaw = false;
-    IRrecv *_recv = nullptr;
-    IRsend *_send = nullptr;
-    decode_results _results;
+    IrRx _rx;
+    IrTx _tx;
 };
-
