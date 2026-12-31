@@ -31,6 +31,7 @@ void IrModule::appendCapabilities(JsonArray &caps) const {
     caps.add("ir_rx");
     caps.add("ir_tx");
     caps.add("ir_tx_raw");
+    caps.add("ir_protocols");
 }
 
 void IrModule::setup() {
@@ -81,6 +82,20 @@ bool IrModule::handleCommand(
         stop();
         reply["ok"] = true;
         reply["ir_rx_active"] = false;
+        return true;
+    }
+
+    if (strcmp(cmd, "IR_PROTOCOLS") == 0) {
+        reply["ok"] = true;
+        JsonArray list = reply["protocols"].to<JsonArray>();
+        list.add("NEC");
+        list.add("Samsung32");
+        list.add("Sony/SIRC");
+        list.add("RC5");
+        list.add("RC6");
+        list.add("LG");
+        list.add("Panasonic");
+        list.add("RAW");
         return true;
     }
 
@@ -181,3 +196,4 @@ void IrModule::tick() {
     RwProtocol::emitEvent(ev);
     _recv->resume();
 }
+

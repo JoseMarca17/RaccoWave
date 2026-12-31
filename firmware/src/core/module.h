@@ -40,3 +40,4 @@ public:
     // True while streaming/listening/scanning.
     virtual bool isActive() const { return false; }
 };
+

@@ -34,3 +34,4 @@ bool send(Type type, uint8_t id, const uint8_t *payload, size_t len);
 bool sendJson(Type type, uint8_t id, const char *jsonStr, size_t len);
 
 } // namespace RwFrame
+

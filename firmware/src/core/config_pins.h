@@ -27,3 +27,4 @@ static constexpr int PIN_IR_RX = 32;        // Supports internal pull-up
 
 // Free spare GPIOs for future drop-in modules: 13, 14, 21, 22, 33, 34, 36, 39
 // (GPIO 21 / 22 remain free for future I2C peripherals.)
+

@@ -21,3 +21,4 @@ static constexpr float SUBGHZ_FREQUENCY_LIST[57] = {
     779.000f, 868.350f, 868.400f, 868.800f, 868.950f, 906.400f, 915.000f, 925.000f,
     928.000f,
 };
+

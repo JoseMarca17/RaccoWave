@@ -54,3 +54,4 @@ void SpiBus::selectNRF24() {
     digitalWrite(PIN_CC1101_CSN, HIGH);
     digitalWrite(PIN_NRF24_CSN, LOW);
 }
+

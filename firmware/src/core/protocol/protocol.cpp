@@ -84,6 +84,21 @@ void handleFrame(RwFrame::Type type, uint8_t id, const uint8_t *payload, size_t 
         return;
     }
 
+    if (strcmp(cmd, "SET_BAUD") == 0) {
+        const uint32_t baud = doc["baud"] | 115200U;
+        if (baud != 115200 && baud != 230400 && baud != 460800 && baud != 921600) {
+            sendError(id, cmd, "unsupported_baud");
+            return;
+        }
+        reply["ok"] = true;
+        reply["baud"] = baud;
+        sendResponse(id, reply);
+        Serial.flush();
+        delay(20);
+        Serial.updateBaudRate(baud);
+        return;
+    }
+
     // Dispatch to registered drop-in modules
     JsonObjectConst args = doc.as<JsonObjectConst>();
     if (ModuleManager::instance().dispatch(id, cmd, args, reply)) {
@@ -133,3 +148,4 @@ const char *deviceId() {
 }
 
 } // namespace RwProtocol
+

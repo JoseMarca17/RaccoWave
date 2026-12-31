@@ -21,3 +21,4 @@ bool sendError(uint8_t frameId, const char *cmd, const char *errorMsg);
 const char *deviceId();
 
 } // namespace RwProtocol
+

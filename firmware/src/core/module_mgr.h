@@ -24,3 +24,4 @@ private:
     ModuleManager() = default;
     std::vector<IModule *> _modules;
 };
+

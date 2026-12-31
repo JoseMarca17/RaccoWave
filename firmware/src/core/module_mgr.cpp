@@ -106,3 +106,4 @@ const char *ModuleManager::activeModuleId() const {
     }
     return "idle";
 }
+

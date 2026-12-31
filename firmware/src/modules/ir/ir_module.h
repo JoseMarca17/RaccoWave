@@ -32,3 +32,4 @@ private:
     IRsend *_send = nullptr;
     decode_results _results;
 };
+

@@ -7,6 +7,30 @@
 #include "../../core/spi_bus.h"
 #include <ELECHOUSE_CC1101_SRC_DRV.h>
 
+// ISR ring buffer for GDO0 OOK/ASK raw edge timing capture
+namespace {
+static constexpr size_t RAW_MAX_PULSES = 256;
+volatile int32_t s_rawPulses[RAW_MAX_PULSES];
+volatile size_t s_rawCount = 0;
+volatile uint32_t s_lastEdgeUs = 0;
+volatile bool s_rawArmed = false;
+
+void IRAM_ATTR onGdo0Change() {
+    if (!s_rawArmed) return;
+    const uint32_t now = micros();
+    const uint32_t dur = now - s_lastEdgeUs;
+    s_lastEdgeUs = now;
+    if (dur < 50 || dur > 50000) return;
+    const size_t idx = s_rawCount;
+    if (idx < RAW_MAX_PULSES) {
+        // Positive = mark (previous state HIGH), negative = space (previous state LOW)
+        const int level = digitalRead(PIN_CC1101_GDO0);
+        s_rawPulses[idx] = level ? -static_cast<int32_t>(dur) : static_cast<int32_t>(dur);
+        s_rawCount = idx + 1;
+    }
+}
+} // namespace
+
 // Exact interpolation helper from Bruce firmware/src/modules/rf/rf_utils.cpp
 static uint8_t cc1101InterpolateFsctrl0(
     float frequency,
@@ -24,6 +48,9 @@ static uint8_t cc1101InterpolateFsctrl0(
 void Cc1101Module::appendCapabilities(JsonArray &caps) const {
     caps.add("cc1101_spectrum");
     caps.add("cc1101_diag");
+    caps.add("cc1101_freqs");
+    caps.add("cc1101_raw_rx");
+    caps.add("cc1101_raw_tx");
     caps.add("cc1101_jam_detect");
 }
 
@@ -32,7 +59,12 @@ void Cc1101Module::setup() {
 }
 
 void Cc1101Module::stop() {
-    _streaming = false;
+    if (_mode == Mode::RAW_RX) {
+        s_rawArmed = false;
+        detachInterrupt(digitalPinToInterrupt(PIN_CC1101_GDO0));
+    }
+    _mode = Mode::IDLE;
+    _jamHitStreak = 0;
     if (_initialized) {
         SpiLockGuard guard;
         if (guard.locked()) {
@@ -119,7 +151,7 @@ void Cc1101Module::applyFixedFreqOokPreset(bool isTx) {
     }
 }
 
-bool Cc1101Module::initHardware() {
+bool Cc1101Module::initHardware(float freqMhz, bool isTx) {
     SpiLockGuard guard;
     if (!guard.locked()) return false;
 
@@ -130,10 +162,10 @@ bool Cc1101Module::initHardware() {
     _version = ELECHOUSE_cc1101.SpiReadStatus(CC1101_VERSION);
     _initialized = (_version != 0x00 && _version != 0xFF);
     if (_initialized) {
-        ELECHOUSE_cc1101.setMHZ(_startMhz);
-        applyPreciseCalibration(_startMhz, false);
+        ELECHOUSE_cc1101.setMHZ(freqMhz);
+        applyPreciseCalibration(freqMhz, isTx);
         ELECHOUSE_cc1101.setRxBW(200);
-        ELECHOUSE_cc1101.SetRx();
+        if (!isTx) ELECHOUSE_cc1101.SetRx();
     }
     SpiBus::deselectAll();
     return _initialized;
@@ -150,8 +182,10 @@ bool Cc1101Module::handleCommand(
     if (strcmp(cmd, "CC1101_STATUS") == 0) {
         reply["ok"] = true;
         reply["initialized"] = _initialized;
-        reply["streaming"] = _streaming;
+        reply["streaming"] = (_mode == Mode::SPECTRUM);
+        reply["mode"] = static_cast<int>(_mode);
         reply["version"] = _version;
+        reply["freq_mhz"] = _freqMhz;
         reply["start_mhz"] = _startMhz;
         reply["end_mhz"] = _endMhz;
         reply["bins"] = _bins;
@@ -165,9 +199,19 @@ bool Cc1101Module::handleCommand(
         return true;
     }
 
+    if (strcmp(cmd, "CC1101_FREQS") == 0) {
+        reply["ok"] = true;
+        JsonArray freqs = reply["freqs"].to<JsonArray>();
+        for (size_t i = 0; i < sizeof(SUBGHZ_FREQUENCY_LIST) / sizeof(SUBGHZ_FREQUENCY_LIST[0]); ++i) {
+            freqs.add(SUBGHZ_FREQUENCY_LIST[i]);
+        }
+        return true;
+    }
+
     if (strcmp(cmd, "CC1101_INIT") == 0) {
         ModuleManager::instance().prepareExclusive(this);
-        const bool ok = initHardware();
+        _freqMhz = args["freq_mhz"] | _freqMhz;
+        const bool ok = initHardware(_freqMhz, false);
         reply["ok"] = ok;
         reply["version"] = _version;
         if (!ok) reply["error"] = "cc1101_not_found";
@@ -196,6 +240,7 @@ bool Cc1101Module::handleCommand(
 
     if (strcmp(cmd, "CC1101_SPECTRUM_START") == 0) {
         ModuleManager::instance().prepareExclusive(this);
+        stop();
         _startMhz = args["start_mhz"] | _startMhz;
         _endMhz = args["end_mhz"] | _endMhz;
         if (_endMhz < _startMhz) {
@@ -211,20 +256,122 @@ bool Cc1101Module::handleCommand(
         _frameIntervalMs = static_cast<uint16_t>(args["frame_ms"] | 150U);
         _binaryStream = args["binary"] | true;
 
-        if (!_initialized && !initHardware()) {
+        if (!_initialized && !initHardware(_startMhz, false)) {
             reply["ok"] = false;
             reply["error"] = "cc1101_not_found";
             return true;
         }
-        _streaming = true;
-        _lastFrameMs = 0;
+        _mode = Mode::SPECTRUM;
+        _lastTickMs = 0;
         reply["ok"] = true;
         reply["streaming"] = true;
         reply["bins"] = _bins;
         return true;
     }
 
-    if (strcmp(cmd, "CC1101_STOP") == 0) {
+    if (strcmp(cmd, "CC1101_RAW_RX_START") == 0) {
+        ModuleManager::instance().prepareExclusive(this);
+        stop();
+        _freqMhz = args["freq_mhz"] | _freqMhz;
+        if (!initHardware(_freqMhz, false)) {
+            reply["ok"] = false;
+            reply["error"] = "cc1101_not_found";
+            return true;
+        }
+        SpiLockGuard guard;
+        if (!guard.locked()) {
+            reply["ok"] = false;
+            reply["error"] = "spi_busy";
+            return true;
+        }
+        SpiBus::selectCC1101();
+        applyFixedFreqOokPreset(false);
+        ELECHOUSE_cc1101.SetRx();
+        SpiBus::deselectAll();
+
+        pinMode(PIN_CC1101_GDO0, INPUT);
+        s_rawCount = 0;
+        s_lastEdgeUs = micros();
+        s_rawArmed = true;
+        attachInterrupt(digitalPinToInterrupt(PIN_CC1101_GDO0), onGdo0Change, CHANGE);
+
+        _mode = Mode::RAW_RX;
+        _lastTickMs = millis();
+        reply["ok"] = true;
+        reply["freq_mhz"] = _freqMhz;
+        return true;
+    }
+
+    if (strcmp(cmd, "CC1101_RAW_TX") == 0) {
+        ModuleManager::instance().prepareExclusive(this);
+        stop();
+        _freqMhz = args["freq_mhz"] | _freqMhz;
+        JsonArrayConst timings = args["timings"].as<JsonArrayConst>();
+        if (timings.isNull() || timings.size() == 0 || timings.size() > 256) {
+            reply["ok"] = false;
+            reply["error"] = "invalid_timings";
+            return true;
+        }
+        if (!initHardware(_freqMhz, true)) {
+            reply["ok"] = false;
+            reply["error"] = "cc1101_not_found";
+            return true;
+        }
+        SpiLockGuard guard;
+        if (!guard.locked()) {
+            reply["ok"] = false;
+            reply["error"] = "spi_busy";
+            return true;
+        }
+        SpiBus::selectCC1101();
+        applyFixedFreqOokPreset(true);
+        ELECHOUSE_cc1101.SetTx();
+        pinMode(PIN_CC1101_GDO0, OUTPUT);
+        digitalWrite(PIN_CC1101_GDO0, LOW);
+
+        const uint8_t repeats = static_cast<uint8_t>(args["repeat"] | 1U);
+        const size_t n = timings.size();
+        for (uint8_t r = 0; r < (repeats > 5 ? 5 : repeats); ++r) {
+            for (size_t i = 0; i < n; ++i) {
+                const int32_t t = timings[i].as<int32_t>();
+                const uint32_t dur = static_cast<uint32_t>(t < 0 ? -t : t);
+                digitalWrite(PIN_CC1101_GDO0, t >= 0 ? HIGH : LOW);
+                delayMicroseconds(dur > 50000 ? 50000 : dur);
+            }
+            digitalWrite(PIN_CC1101_GDO0, LOW);
+        }
+        pinMode(PIN_CC1101_GDO0, INPUT);
+        ELECHOUSE_cc1101.setSidle();
+        SpiBus::deselectAll();
+
+        reply["ok"] = true;
+        reply["sent"] = n;
+        reply["freq_mhz"] = _freqMhz;
+        return true;
+    }
+
+    if (strcmp(cmd, "CC1101_JAM_DETECT_START") == 0) {
+        ModuleManager::instance().prepareExclusive(this);
+        stop();
+        _freqMhz = args["freq_mhz"] | _freqMhz;
+        _jamThresholdDb = args["threshold_db"] | 18.0f;
+        if (!initHardware(_freqMhz, false)) {
+            reply["ok"] = false;
+            reply["error"] = "cc1101_not_found";
+            return true;
+        }
+        _baselineDbm = -95.0f;
+        _jamHitStreak = 0;
+        _mode = Mode::JAM_DETECT;
+        _lastTickMs = 0;
+        reply["ok"] = true;
+        reply["freq_mhz"] = _freqMhz;
+        reply["threshold_db"] = _jamThresholdDb;
+        return true;
+    }
+
+    if (strcmp(cmd, "CC1101_STOP") == 0 || strcmp(cmd, "CC1101_RAW_RX_STOP") == 0 ||
+        strcmp(cmd, "CC1101_JAM_DETECT_STOP") == 0) {
         stop();
         reply["ok"] = true;
         reply["streaming"] = false;
@@ -268,7 +415,6 @@ void Cc1101Module::sweepStep() {
 
     const uint16_t seq = _seq++;
     if (_binaryStream) {
-        // [sub=0x10:1B][seq:2B LE][start_khz:4B LE][step_khz:4B LE][bins:1B][rssi_i8[bins]]
         uint8_t pkt[12 + 128];
         const uint32_t startKhz = static_cast<uint32_t>(_startMhz * 1000.0f);
         const uint32_t stepKhz = static_cast<uint32_t>(stepMhz * 1000.0f);
@@ -296,9 +442,76 @@ void Cc1101Module::sweepStep() {
     }
 }
 
+void Cc1101Module::rawRxTick() {
+    if (millis() - _lastTickMs < 200) return;
+    _lastTickMs = millis();
+
+    const size_t count = s_rawCount;
+    if (count < 16) return;
+
+    s_rawArmed = false;
+    const size_t sendCount = count > RAW_MAX_PULSES ? RAW_MAX_PULSES : count;
+    JsonDocument ev;
+    ev["ev"] = "cc1101_raw";
+    ev["freq_mhz"] = _freqMhz;
+    ev["count"] = sendCount;
+    JsonArray arr = ev["timings"].to<JsonArray>();
+    for (size_t i = 0; i < sendCount; ++i) {
+        arr.add(s_rawPulses[i]);
+    }
+    s_rawCount = 0;
+    s_lastEdgeUs = micros();
+    s_rawArmed = true;
+
+    RwProtocol::emitEvent(ev);
+}
+
+void Cc1101Module::jamDetectTick() {
+    if (millis() - _lastTickMs < 250) return;
+    _lastTickMs = millis();
+
+    SpiLockGuard guard(20);
+    if (!guard.locked()) return;
+
+    SpiBus::selectCC1101();
+    const int rssi = ELECHOUSE_cc1101.getRssi();
+    SpiBus::deselectAll();
+
+    const float delta = static_cast<float>(rssi) - _baselineDbm;
+    if (delta >= _jamThresholdDb) {
+        _jamHitStreak++;
+        if (_jamHitStreak >= 3) {
+            JsonDocument ev;
+            ev["ev"] = "cc1101_jam_alert";
+            ev["freq_mhz"] = _freqMhz;
+            ev["rssi_dbm"] = rssi;
+            ev["baseline_dbm"] = _baselineDbm;
+            ev["delta_db"] = delta;
+            RwProtocol::emitEvent(ev);
+            _jamHitStreak = 0;
+        }
+    } else {
+        _jamHitStreak = 0;
+        _baselineDbm = _baselineDbm * 0.9f + static_cast<float>(rssi) * 0.1f;
+    }
+}
+
 void Cc1101Module::tick() {
-    if (!_streaming || !_initialized) return;
-    if (millis() - _lastFrameMs < _frameIntervalMs) return;
-    _lastFrameMs = millis();
-    sweepStep();
+    if (!_initialized) return;
+    switch (_mode) {
+        case Mode::SPECTRUM:
+            if (millis() - _lastTickMs >= _frameIntervalMs) {
+                _lastTickMs = millis();
+                sweepStep();
+            }
+            break;
+        case Mode::RAW_RX:
+            rawRxTick();
+            break;
+        case Mode::JAM_DETECT:
+            jamDetectTick();
+            break;
+        default:
+            break;
+    }
 }

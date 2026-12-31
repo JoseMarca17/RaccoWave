@@ -39,3 +39,4 @@ public:
 private:
     bool _locked;
 };
+
